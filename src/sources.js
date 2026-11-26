@@ -121,35 +121,89 @@ const RAW_SOURCES = {
   ru: 'https://www.sravni.ru/valjuty/moskva/',
 };
 const num = s => Number(String(s).replace(/\s/g, '').replace(',', '.'));
-// Armenian banks from a Markdown table: | Bank | ... | buy | sell |  (USD rows, AMD per USD)
-function parseAM(md, usdAmd) {
-  const rows = [];
-  for (const line of md.split('\n')) {
-    if (!line.includes('|')) continue;
-    const cells = line.split('|').map(c => c.trim()).filter(Boolean);
-    if (cells.length < 3 || !/bank|банк/i.test(cells[0])) continue;
-    const nums = cells.slice(1).map(num).filter(v => v > 0);
-    if (nums.length < 2) continue;
-    const [buy, sell] = nums.slice(-2);
-    if (buy < sell && within(buy, usdAmd, 0.1) && within(sell, usdAmd, 0.1)) rows.push([cells[0].replace(/\*+/g, '').slice(0, 48), 'USD', buy, sell]);
-  }
-  return rows;
+const strip = h => String(h).replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&#0?39;/g, "'").replace(/\s+/g, ' ').trim();
+// local-currency units per 1 unit of `cur`, from the EUR-based market rates
+const midOf = (R, local, cur) => (R && R[local] && R[cur] ? R[local] / R[cur] : 0);
+// keep the most useful rows: plausible, buy <= sell, narrowest spread first
+function tidy(rows, R, local, max) {
+  const ok = rows.filter(([n, c, b, s]) => n && b > 0 && s > 0 && b <= s && within(b, midOf(R, local, c), 0.06) && within(s, midOf(R, local, c), 0.06));
+  const seen = new Set();
+  return ok.sort((a, b) => (a[3] - a[2]) / a[3] - (b[3] - b[2]) / b[3])
+    .filter(r => { const k = r[0] + '|' + r[1]; if (seen.has(k)) return false; seen.add(k); return true; })
+    .slice(0, max);
 }
+// Armenian banks (allratestoday Markdown mirror). Sections "## ... USD / ... AMD", tables "| Bank | Selling | Buying | ...".
+function parseAM(md, R) {
+  const rows = [];
+  let cur = null;
+  for (const line of md.split('\n')) {
+    const h = line.match(/^#{2,3}\s.*?\b([A-Z]{3})\b[^|]*\/[^|]*\bAMD\b/);
+    if (h) { cur = h[1]; continue; }
+    if (/^#{1,3}\s/.test(line)) { cur = null; continue; }
+    if (!cur || !line.startsWith('|')) continue;
+    const cells = line.split('|').slice(1, -1).map(c => c.trim());
+    const name = (cells[0] || '').match(/\*\*([^*]+)\*\*/);
+    if (!name || /central bank/i.test(name[1])) continue;
+    const sell = num(cells[1]), buy = num(cells[2]);
+    rows.push([name[1].trim().slice(0, 48), cur, buy, sell]);
+  }
+  return tidy(rows, R, 'AMD', 40);
+}
+// Almaty exchange offices (bank.kz): one <table> per currency, rows: name | buy | sell | address
+function parseKZ(html, R) {
+  const rows = [];
+  const parts = html.split('class="currency-table"');
+  for (let i = 1; i < parts.length; i++) {
+    const codes = strip(parts[i - 1].slice(-4000)).match(/\b[A-Z]{3}\b/g);
+    const cur = codes && codes[codes.length - 1];
+    if (!cur || !R || !R[cur]) continue;
+    const body = parts[i].split(/<\/table>/)[0];
+    for (const tr of body.matchAll(/<tr class="currency-row">([\s\S]*?)<\/tr>/g)) {
+      const td = [...tr[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(m => strip(m[1]));
+      if (td.length >= 3) rows.push([td[0].slice(0, 48), cur, num(td[1]), num(td[2])]);
+    }
+  }
+  return tidy(rows, R, 'KZT', 30);
+}
+// Moscow banks (sravni.ru): Next.js data, query ["bank-rates","v2",{...}] -> [{organization:{name:{short}}, branches:[{rates:[{buy,sell,quoteCurrency}]}]}]
+function parseRU(html, R) {
+  const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  if (!m) return [];
+  const qs = (((JSON.parse(m[1]).props || {}).pageProps || {}).initialState || {}).query;
+  const rows = [];
+  for (const q of (qs && qs.queries) || []) {
+    const k = q.queryKey || [];
+    if (k[0] !== 'bank-rates' || k[1] !== 'v2' || !k[2] || typeof k[2] !== 'object') continue;
+    for (const org of (q.state && q.state.data) || []) {
+      const name = org.organization && org.organization.name && org.organization.name.short;
+      const best = {};
+      for (const br of org.branches || []) for (const r of br.rates || []) {
+        const c = r.quoteCurrency; if (!c || !(r.buy > 0) || !(r.sell > 0)) continue;
+        const b = best[c] || (best[c] = { buy: 0, sell: Infinity });
+        b.buy = Math.max(b.buy, r.buy); b.sell = Math.min(b.sell, r.sell);
+      }
+      for (const [c, b] of Object.entries(best)) rows.push([String(name || '').slice(0, 48), c, b.buy, b.sell]);
+    }
+  }
+  return tidy(rows, R, 'RUB', 20);
+}
+const PARSERS = { AM: ['am', parseAM], KZ: ['kz', parseKZ], RU: ['ru', parseRU] };
 async function refreshPlaces(prev, store) {
   const out = JSON.parse(JSON.stringify(prev || { c: {} }));
   const R = store.rates && store.rates.rates;
-  let ok = 0;
-  try {
-    const usdAmd = R ? R.AMD / R.USD : 360;
-    const rows = parseAM(await fetchText(RAW_SOURCES.am), usdAmd);
-    if (rows.length >= 3 && out.c.AM) { out.c.AM.rows = rows; out.c.AM.d = today(); ok++; }
-    else console.warn('places AM: parsed', rows.length, 'rows');
-  } catch (e) { console.warn('places AM', e.message); }
-  // Almaty (bank.kz) and Moscow (sravni.ru): parsers to be added once their page markup is verified
-  // through /api/raw; until then the bundled snapshot is kept (the page hides it after 5 days).
-  if (!ok) throw new Error('places: nothing refreshed');
+  const report = {};
+  for (const [code, [src, parse]] of Object.entries(PARSERS)) {
+    try {
+      const rows = parse(await fetchText(RAW_SOURCES[src], { timeout: 30000 }), R);
+      report[code] = rows.length;
+      if (rows.length >= 3 && out.c[code]) { out.c[code].rows = rows; out.c[code].d = today(); }
+    } catch (e) { report[code] = 'error: ' + e.message.slice(0, 80); }
+  }
+  console.log('places', JSON.stringify(report));
+  if (!Object.values(report).some(n => n >= 3)) throw new Error('places: nothing refreshed ' + JSON.stringify(report));
   out.updatedAt = new Date().toISOString();
+  out.report = report;
   return out;
 }
 
-module.exports = { refreshRates, refreshOfficial, refreshQuotes, refreshPlaces, RAW_SOURCES, fetchText, compactQuotes, parseAM };
+module.exports = { refreshRates, refreshOfficial, refreshQuotes, refreshPlaces, RAW_SOURCES, fetchText, compactQuotes, parseAM, parseKZ, parseRU };
